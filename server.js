@@ -39,14 +39,15 @@ const bot = new TelegramBot(BOT_TOKEN, {
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 
 bot.setMyCommands([
-  { command: '/wpm', description: 'Твоя статистика и WPM' },
-  { command: '/top', description: 'Рейтинг чата' },
-  { command: '/duel', description: 'Вызвать на дуэль' },
-  { command: '/test', description: 'Тест скорости (на точность)' },
-  { command: '/profile', description: 'Подробный профиль' },
-  { command: '/titles', description: 'Твои титулы' },
-  { command: '/settings', description: 'Настройки чата (для админов)' },
-  { command: '/help', description: 'Справка по боту' }
+  { command: 'start', description: 'Запуск и справка' },
+  { command: 'wpm', description: 'Твоя статистика и WPM' },
+  { command: 'top', description: 'Рейтинг чата' },
+  { command: 'duel', description: 'Вызвать на дуэль' },
+  { command: 'test', description: 'Тест скорости (на точность)' },
+  { command: 'profile', description: 'Подробный профиль' },
+  { command: 'titles', description: 'Твои титулы' },
+  { command: 'settings', description: 'Настройки чата (для админов)' },
+  { command: 'help', description: 'Справка по боту' }
 ]).catch(() => {});
 
 // =============================================
@@ -76,6 +77,7 @@ const topCooldowns = {};
 const titlesCooldowns = {};
 const titleNotifications = []; // {chatId, msgId, time}
 const activeSpamDuels = {};
+const pendingOwnerBroadcasts = new Map(); // ownerId -> true
 
 // =============================================
 // SUPABASE CHECK
@@ -261,6 +263,38 @@ function calculateSimilarity(a, b) {
 
 function defaultSettings() {
   return { trolling_enabled: true, duels_enabled: true, autowpm_enabled: true, min_chars: 6, cooldown_seconds: 3, max_wpm_limit: 300, troll_chance: 0.15 };
+}
+
+async function getKnownGroupChats() {
+  try {
+    const { data } = await supabase.from('chat_settings').select('chat_id');
+    return [...new Set((data || [])
+      .map(r => r.chat_id)
+      .filter(chatId => Number.isInteger(chatId) && chatId < 0))];
+  } catch (e) {
+    return [];
+  }
+}
+
+async function broadcastMessageFromOwner(msg) {
+  const chats = await getKnownGroupChats();
+  let success = 0;
+  let failed = 0;
+
+  const copyFn = typeof bot.copyMessage === 'function'
+    ? bot.copyMessage.bind(bot)
+    : bot.forwardMessage.bind(bot);
+
+  for (const chatId of chats) {
+    try {
+      await copyFn(chatId, msg.chat.id, msg.message_id);
+      success++;
+    } catch (e) {
+      failed++;
+    }
+  }
+
+  return { total: chats.length, success, failed };
 }
 
 // =============================================
@@ -743,6 +777,8 @@ bot.onText(/\/start(.*)/, async (msg, match) => {
 
 добавь меня в чат и узнай, кто здесь самый быстрый
 
+для лучшей работы бота и отличия от фейков лучше дайте префикс/тег <b>TYPEWAR</b>
+
 /titles — твои титулы
   `, { parse_mode: 'HTML' });
 });
@@ -752,8 +788,15 @@ bot.on('new_chat_members', async (msg) => {
     const me = await bot.getMe();
     if (!msg.new_chat_members.some(m => m.id === me.id)) return;
     await getChatSettings(msg.chat.id);
-    bot.sendMessage(msg.chat.id, `💀 <b>TYPEWAR</b> активирован\n\nсчитаю WPM, провожу дуэли на скорость.`, { parse_mode: 'HTML' });
+    bot.sendMessage(msg.chat.id, `💀 <b>TYPEWAR</b> активирован\n\nсчитаю WPM, провожу дуэли на скорость.\n\nдля лучшей работы бота и отличия от фейков лучше дайте префикс/тег <b>TYPEWAR</b>.`, { parse_mode: 'HTML' });
   } catch (e) { }
+});
+
+// /rass — только для владельца, без регистрации в списке команд
+bot.onText(/\/rass\b/, async (msg) => {
+  if (msg.chat.type !== 'private' || msg.from.id !== OWNER_ID) return;
+  pendingOwnerBroadcasts.set(msg.from.id, true);
+  bot.sendMessage(msg.chat.id, `📣 <b>РЕЖИМ РАССЫЛКИ ВКЛЮЧЁН</b>\n\nОтправь следующее сообщение, фото, файл или видео — я разошлю его по всем группам, где бот уже есть.\n\nЧтобы отменить, просто отправь любую команду.`, { parse_mode: 'HTML' });
 });
 
 // /titles
@@ -1253,6 +1296,26 @@ bot.onText(/\/help/, async (msg) => {
 // 💀 ГЛАВНЫЙ ОБРАБОТЧИК СООБЩЕНИЙ
 // =============================================
 bot.on('message', async (msg) => {
+  if (msg.chat.type === 'private' && msg.from && msg.from.id === OWNER_ID && pendingOwnerBroadcasts.get(msg.from.id)) {
+    if (msg.text && msg.text.startsWith('/')) {
+      if (/^\/rass\b/i.test(msg.text.trim())) return;
+      pendingOwnerBroadcasts.delete(msg.from.id);
+      bot.sendMessage(msg.chat.id, '📣 Режим рассылки отменён.');
+      return;
+    }
+
+    pendingOwnerBroadcasts.delete(msg.from.id);
+    const result = await broadcastMessageFromOwner(msg);
+    bot.sendMessage(msg.chat.id, `
+📣 <b>РАССЫЛКА ЗАВЕРШЕНА</b>
+━━━━━━━━━━━━━━━
+Групп найдено: <b>${result.total}</b>
+Отправлено: <b>${result.success}</b>
+Ошибок: <b>${result.failed}</b>
+    `, { parse_mode: 'HTML' });
+    return;
+  }
+
   if (!msg.text) return;
   if (msg.text.startsWith('/')) return;
   if (msg.from.is_bot) return;
